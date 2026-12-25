@@ -1,0 +1,299 @@
+name: NIGAR Android APK Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nigar-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build NIGAR
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "Android SDK manager was not found." >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Find or extract NIGAR project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT=""
+          find_project() {
+            while IFS= read -r -d '' settings; do
+              dir="$(dirname "$settings")"
+              if [[ -f "$dir/app/build.gradle.kts" || -f "$dir/app/build.gradle" ]]; then
+                PROJECT="$dir"
+                return 0
+              fi
+            done < <(find . -type f \( -name settings.gradle.kts -o -name settings.gradle \) -not -path './.git/*' -not -path '*/build/*' -not -path '*/.gradle/*' -print0)
+            return 1
+          }
+          if find_project; then
+            if [[ -n "$(find . -maxdepth 5 -type f -iname '*.zip' -not -path './.git/*' -print -quit)" ]]; then
+              echo "::warning::Building the extracted project folder ($PROJECT); ZIP files in the repository are ignored."
+            fi
+          else
+            mkdir -p "$RUNNER_TEMP/nigar-source"
+            FOUND_ARCHIVE=""
+            while IFS= read -r archive; do
+              if unzip -Z1 "$archive" | grep -E '(^|/)settings\.gradle(\.kts)?$' >/dev/null; then
+                FOUND_ARCHIVE="$archive"
+              fi
+            done < <(find . -maxdepth 5 -type f -iname '*.zip' -not -path './.git/*' -printf '%f\t%p\n' | sort -V | cut -f2-)
+            if [[ -z "$FOUND_ARCHIVE" ]]; then
+              echo "No project folder and no source ZIP found." >&2
+              exit 1
+            fi
+            unzip -oq "$FOUND_ARCHIVE" -d "$RUNNER_TEMP/nigar-source"
+            cd "$RUNNER_TEMP/nigar-source"
+            find_project || exit 1
+          fi
+          PROJECT="$(realpath "$PROJECT")"
+          echo "dir=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          test -f "$PROJECT/settings.gradle.kts" || test -f "$PROJECT/settings.gradle"
+          test -f "$PROJECT/app/build.gradle.kts" || test -f "$PROJECT/app/build.gradle"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Read project version
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_FILE="app/build.gradle.kts"
+          if [[ ! -f "$BUILD_FILE" ]]; then BUILD_FILE="app/build.gradle"; fi
+          NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]=]+"([^"]+)".*/\1/p' "$BUILD_FILE" | head -n 1)"
+          CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]=]+([0-9]+).*/\1/p' "$BUILD_FILE" | head -n 1)"
+          [[ -n "$NAME" && -n "$CODE" ]] || exit 1
+          echo "APP_VERSION=$NAME" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "Building NIGAR $NAME (versionCode $CODE)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify offline OCR models
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for language in fas eng; do
+            MODEL="app/src/main/assets/tessdata/$language.traineddata"
+            test -s "$MODEL" || { echo "Missing OCR model: $MODEL" >&2; exit 1; }
+            ls -lh "$MODEL"
+          done
+
+      - name: Run unit tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest 2>&1 | tee -a "$RUNNER_TEMP/gradle.log"
+
+      - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: gradle --no-daemon --stacktrace :app:assembleDebug 2>&1 | tee -a "$RUNNER_TEMP/gradle.log"
+
+      - name: Verify Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/35.* 2>/dev/null | sort -V | tail -n 1)"
+          [[ -n "$BUILD_TOOLS" ]] || BUILD_TOOLS="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.0"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
+          unzip -Z1 "$APK" > "$RUNNER_TEMP/apk-files.txt"
+          grep -qx 'assets/tessdata/fas.traineddata' "$RUNNER_TEMP/apk-files.txt"
+          grep -qx 'assets/tessdata/eng.traineddata' "$RUNNER_TEMP/apk-files.txt"
+          for abi in arm64-v8a armeabi-v7a; do
+            grep -Eq "^lib/$abi/.*tesseract.*\.so$" "$RUNNER_TEMP/apk-files.txt" || exit 1
+          done
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$APK" "$RUNNER_TEMP/out/NIGAR-$APP_VERSION-debug.apk"
+
+      - name: Check release signing secrets
+        id: signing_check
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.NIGAR_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.NIGAR_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NIGAR_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.NIGAR_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          values=("$KEYSTORE_BASE64" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD")
+          configured=0
+          for value in "${values[@]}"; do
+            if [[ -n "$value" ]]; then configured=$((configured + 1)); fi
+          done
+          if [[ "$configured" -eq 0 ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets are not configured. Debug APK only."
+          elif [[ "$configured" -ne 4 ]]; then
+            echo "All four signing secrets must be configured." >&2
+            exit 1
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare and validate release signing key
+        if: ${{ steps.signing_check.outputs.enabled == 'true' }}
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.NIGAR_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.NIGAR_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NIGAR_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/nigar-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          keytool -list -keystore "$KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
+          echo "NIGAR_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Build signed Release APK
+        if: ${{ steps.signing_check.outputs.enabled == 'true' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          NIGAR_KEYSTORE_PATH: ${{ runner.temp }}/nigar-release.jks
+          NIGAR_KEYSTORE_PASSWORD: ${{ secrets.NIGAR_KEYSTORE_PASSWORD }}
+          NIGAR_KEY_ALIAS: ${{ secrets.NIGAR_KEY_ALIAS }}
+          NIGAR_KEY_PASSWORD: ${{ secrets.NIGAR_KEY_PASSWORD }}
+        shell: bash
+        run: gradle --no-daemon --stacktrace :app:assembleRelease 2>&1 | tee -a "$RUNNER_TEMP/gradle.log"
+
+      - name: Verify signed Release APK and print certificate fingerprint
+        if: ${{ steps.signing_check.outputs.enabled == 'true' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK"
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/35.* 2>/dev/null | sort -V | tail -n 1)"
+          [[ -n "$BUILD_TOOLS" ]] || BUILD_TOOLS="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.0"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/cert.txt"
+          grep 'SHA-256 digest' "$RUNNER_TEMP/cert.txt" >> "$GITHUB_STEP_SUMMARY"
+          unzip -Z1 "$APK" > "$RUNNER_TEMP/release-files.txt"
+          for language in fas eng; do
+            grep -qx "assets/tessdata/$language.traineddata" "$RUNNER_TEMP/release-files.txt" || exit 1
+          done
+          for abi in arm64-v8a armeabi-v7a; do
+            grep -Eq "^lib/$abi/.*tesseract.*\.so$" "$RUNNER_TEMP/release-files.txt" || exit 1
+          done
+          BADGING="$("$BUILD_TOOLS/aapt2" dump badging "$APK")"
+          grep -q "versionCode='$APP_VERSION_CODE' versionName='$APP_VERSION'" <<< "$BADGING" || exit 1
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$APK" "$RUNNER_TEMP/out/NIGAR-$APP_VERSION-release.apk"
+          (cd "$RUNNER_TEMP/out" && sha256sum "NIGAR-$APP_VERSION-release.apk" > "NIGAR-$APP_VERSION-release.apk.sha256")
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: NIGAR-${{ env.APP_VERSION }}-debug-APK
+          path: ${{ runner.temp }}/out/NIGAR-${{ env.APP_VERSION }}-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload signed Release APK
+        if: ${{ steps.signing_check.outputs.enabled == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: NIGAR-${{ env.APP_VERSION }}-signed-release-APK
+          path: |
+            ${{ runner.temp }}/out/NIGAR-${{ env.APP_VERSION }}-release.apk
+            ${{ runner.temp }}/out/NIGAR-${{ env.APP_VERSION }}-release.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload R8 mapping (needed to read release crash logs)
+        if: ${{ steps.signing_check.outputs.enabled == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: NIGAR-${{ env.APP_VERSION }}-R8-mapping
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Run Android lint
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: gradle --no-daemon --stacktrace :app:lintDebug 2>&1 | tee -a "$RUNNER_TEMP/gradle.log"
+
+      - name: Upload test and lint reports
+        if: ${{ always() && env.PROJECT_DIR != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: NIGAR-${{ env.APP_VERSION }}-test-lint-reports
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/reports/tests/
+            ${{ env.PROJECT_DIR }}/app/build/reports/lint-results-debug.html
+            ${{ env.PROJECT_DIR }}/app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload build reports on failure
+        if: ${{ failure() && env.PROJECT_DIR != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: NIGAR-${{ env.APP_VERSION }}-build-reports
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/reports/
+            ${{ env.PROJECT_DIR }}/app/build/outputs/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Show compile and test errors
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          LOG="$RUNNER_TEMP/gradle.log"
+          [[ -f "$LOG" ]] || exit 0
+          {
+            echo '### Errors'
+            echo '```'
+            grep -E '^e: |FAILED|What went wrong' -A2 "$LOG" | head -n 150 || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove signing key
+        if: ${{ always() }}
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/nigar-release.jks"
